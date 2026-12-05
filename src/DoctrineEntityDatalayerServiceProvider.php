@@ -70,7 +70,7 @@ class DoctrineEntityDatalayerServiceProvider extends ServiceProvider
         \Apie\ServiceProviderGenerator\TagMap::register(
             $this->app,
             \Apie\DoctrineEntityDatalayer\IndexStrategy\IndexAfterResponseIsSentStrategy::class,
-            array(
+            array (
               0 => 'kernel.event_subscriber',
             )
         );
@@ -89,7 +89,7 @@ class DoctrineEntityDatalayerServiceProvider extends ServiceProvider
         \Apie\ServiceProviderGenerator\TagMap::register(
             $this->app,
             \Apie\DoctrineEntityDatalayer\DoctrineEntityDatalayer::class,
-            array(
+            array (
               0 => 'apie.datalayer',
             )
         );
@@ -112,7 +112,7 @@ class DoctrineEntityDatalayerServiceProvider extends ServiceProvider
         \Apie\ServiceProviderGenerator\TagMap::register(
             $this->app,
             \Apie\DoctrineEntityDatalayer\OrmBuilder::class,
-            array(
+            array (
               0 => 'always-singleton',
             )
         );
