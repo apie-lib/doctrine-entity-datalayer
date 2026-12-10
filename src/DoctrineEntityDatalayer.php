@@ -1,9 +1,11 @@
 <?php
 namespace Apie\DoctrineEntityDatalayer;
 
+use Apie\Core\ApieLib;
 use Apie\Core\Attributes\OverwriteAfterPersist;
 use Apie\Core\BoundedContext\BoundedContextId;
 use Apie\Core\Context\ApieContext;
+use Apie\Core\Datalayers\ApieDatalayerWithEtag;
 use Apie\Core\Datalayers\ApieDatalayerWithFilters;
 use Apie\Core\Datalayers\DataLayerMetadata;
 use Apie\Core\Datalayers\Lists\EntityListInterface;
@@ -15,6 +17,7 @@ use Apie\Core\Identifiers\IdentifierInterface;
 use Apie\Core\Lists\StringSet;
 use Apie\Core\Metadata\MetadataFactory;
 use Apie\Core\TypeUtils;
+use Apie\DoctrineEntityConverter\Entities\EntityVersionState;
 use Apie\DoctrineEntityDatalayer\Exceptions\InsertConflict;
 use Apie\DoctrineEntityDatalayer\Factories\DoctrineListFactory;
 use Apie\DoctrineEntityDatalayer\Factories\EntityQueryFilterFactory;
@@ -30,11 +33,12 @@ use DateTimeImmutable;
 use Doctrine\DBAL\Exception\UniqueConstraintViolationException;
 use Doctrine\ORM\EntityManagerInterface;
 use Doctrine\ORM\Exception\EntityIdentityCollisionException;
+use Doctrine\ORM\Mapping\ClassMetadata;
 use ReflectionAttribute;
 use ReflectionClass;
 use ReflectionProperty;
 
-class DoctrineEntityDatalayer implements ApieDatalayerWithFilters
+class DoctrineEntityDatalayer implements ApieDatalayerWithFilters, ApieDatalayerWithEtag
 {
     private ?EntityManagerInterface $entityManager = null;
 
@@ -174,6 +178,90 @@ class DoctrineEntityDatalayer implements ApieDatalayerWithFilters
         );
     }
 
+    public function getEtag(ReflectionClass $class, BoundedContextId $boundedContextId): ?string
+    {
+        $entityManager = $this->getEntityManager();
+        $metadata = $this->getVersionMetadata($entityManager);
+        $connection = $entityManager->getConnection();
+        $version = $connection->fetchOne(
+            sprintf(
+                'SELECT %s FROM %s WHERE %s = ? AND %s = ?',
+                $connection->quoteSingleIdentifier($metadata->getColumnName('version')),
+                $connection->quoteSingleIdentifier($metadata->getTableName()),
+                $connection->quoteSingleIdentifier($metadata->getColumnName('boundedContextId')),
+                $connection->quoteSingleIdentifier($metadata->getColumnName('resource'))
+            ),
+            [$boundedContextId->toNative(), $class->name]
+        );
+
+        return (string) ($version === false ? 0 : (int) $version);
+    }
+
+    /**
+     * @return ClassMetadata<EntityVersionState>
+     */
+    private function getVersionMetadata(EntityManagerInterface $entityManager): ClassMetadata
+    {
+        foreach ($entityManager->getMetadataFactory()->getAllMetadata() as $classMetadata) {
+            if (is_subclass_of($classMetadata->getName(), EntityVersionState::class)) {
+                return $classMetadata;
+            }
+        }
+        throw new \UnexpectedValueException('Could not find the apie_version entity.');
+    }
+
+    /**
+     * Atomically increments the operation counter for a resource class in a bounded context.
+     * The (bounded context, resource) pair is the primary key, so concurrent first inserts
+     * conflict and fall back to the atomic UPDATE instead of losing an increment.
+     *
+     * @param ReflectionClass<covariant EntityInterface> $domainClass
+     */
+    private function incrementVersion(ReflectionClass $domainClass, ?BoundedContextId $boundedContextId): void
+    {
+        $entityManager = $this->getEntityManager();
+        $metadata = $this->getVersionMetadata($entityManager);
+        $connection = $entityManager->getConnection();
+        $table = $connection->quoteSingleIdentifier($metadata->getTableName());
+        $contextColumn = $connection->quoteSingleIdentifier($metadata->getColumnName('boundedContextId'));
+        $resourceColumn = $connection->quoteSingleIdentifier($metadata->getColumnName('resource'));
+        $versionColumn = $connection->quoteSingleIdentifier($metadata->getColumnName('version'));
+        $now = ApieLib::getPsrClock()->now()->format('U.u');
+        $key = [$boundedContextId?->toNative() ?? 'unknown', $domainClass->name];
+        $updatedAtColumn = $connection->quoteSingleIdentifier($metadata->getColumnName('updatedAt'));
+        $update = sprintf(
+            'UPDATE %1$s SET %2$s = %2$s + 1, %5$s = ? WHERE %3$s = ? AND %4$s = ?',
+            $table,
+            $versionColumn,
+            $contextColumn,
+            $resourceColumn,
+            $updatedAtColumn
+        );
+        $updateParams = [$now, ...$key];
+        if ($connection->executeStatement($update, $updateParams) > 0) {
+            return;
+        }
+        $insertColumns = [
+            $contextColumn,
+            $resourceColumn,
+            $versionColumn,
+            $connection->quoteSingleIdentifier($metadata->getColumnName('createdAt')),
+            $updatedAtColumn,
+        ];
+        try {
+            $connection->executeStatement(
+                sprintf(
+                    'INSERT INTO %s (%s) VALUES (?, ?, 1, ?, ?)',
+                    $table,
+                    implode(', ', $insertColumns)
+                ),
+                [...$key, $now, $now]
+            );
+        } catch (UniqueConstraintViolationException) {
+            $connection->executeStatement($update, $updateParams);
+        }
+    }
+
     private function getDoctrineProperty(StorageDtoInterface $entity, string $property): mixed
     {
         if (!property_exists($entity, $property)) {
@@ -211,6 +299,7 @@ class DoctrineEntityDatalayer implements ApieDatalayerWithFilters
         } catch (UniqueConstraintViolationException|EntityIdentityCollisionException $uniqueConstraintViolation) {
             throw new InsertConflict($uniqueConstraintViolation);
         }
+        $this->incrementVersion($domainClass, $boundedContextId);
         if (TypeUtils::findAttributes(new ReflectionClass($entity), OverwriteAfterPersist::class)) {
             $this->domainToStorageConverter->injectExistingDomainObject(
                 $entity,
@@ -241,6 +330,7 @@ class DoctrineEntityDatalayer implements ApieDatalayerWithFilters
         );
         $entityManager->persist($doctrineEntity);
         $entityManager->flush();
+        $this->incrementVersion($domainClass, $boundedContextId);
         if (TypeUtils::findAttributes(new ReflectionClass($entity), OverwriteAfterPersist::class)) {
             $this->domainToStorageConverter->injectExistingDomainObject(
                 $entity,
@@ -266,6 +356,7 @@ class DoctrineEntityDatalayer implements ApieDatalayerWithFilters
         }
         $entityManager->remove($doctrineEntity);
         $entityManager->flush();
+        $this->incrementVersion($domainClass, $boundedContextId);
     }
 
     public function upsert(EntityInterface $entity, ?BoundedContextId $boundedContextId): EntityInterface
@@ -289,6 +380,7 @@ class DoctrineEntityDatalayer implements ApieDatalayerWithFilters
         }
         $entityManager->persist($doctrineEntity);
         $entityManager->flush();
+        $this->incrementVersion($domainClass, $boundedContextId);
         if (TypeUtils::findAttributes(new ReflectionClass($entity), OverwriteAfterPersist::class)) {
             $this->domainToStorageConverter->injectExistingDomainObject(
                 $entity,

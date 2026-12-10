@@ -72,8 +72,10 @@ final class DoctrineEntityList implements EntityListInterface
     {
         $query = $this->createNativeQuery($search, noPagination: false);
         $list = [];
+        
         foreach ($query->toIterable() as $rowResult) {
             DoctrineUtils::loadAllProxies($rowResult);
+
             $list[] = $this->domainToStorageConverter->createDomainObject($rowResult);
         }
         return new PaginatedResult(

@@ -75,6 +75,15 @@ class DoctrineEntityDatalayerTest extends TestCase
             $this->assertSame('1.0.0-RC3', $metadata->createdInApieVersion);
             $this->assertSame('1.0.0-RC3', $metadata->updatedInApieVersion);
             $this->assertEquals($metadata->createdAt, $metadata->updatedAt);
+            $testItem->persistExisting($entity);
+            $versions = $ormBuilder->createEntityManager()->getConnection()->fetchFirstColumn(
+                'SELECT version FROM apie_version WHERE resource = ?',
+                [UserWithAddress::class]
+            );
+            $this->assertSame([2], array_map('intval', $versions));
+            $class = new \ReflectionClass(UserWithAddress::class);
+            $context = new \Apie\Core\BoundedContext\BoundedContextId('unknown');
+            $this->assertSame('2', $testItem->getEtag($class, $context));
         } finally {
             system('rm -rf '  . escapeshellarg($tempFolder));
         }
